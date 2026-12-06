@@ -23,11 +23,22 @@ android {
 
     buildFeatures { buildConfig = true }
 
+    // CI passes a stable key through environment variables (see .github/workflows/build-apk.yml).
+    val ks = System.getenv("CLY_KEYSTORE")
+    signingConfigs {
+        if (ks != null) create("cly") {
+            storeFile = file(ks)
+            storePassword = System.getenv("CLY_STORE_PASSWORD")
+            keyAlias = System.getenv("CLY_KEY_ALIAS")
+            keyPassword = System.getenv("CLY_KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sideloaded app: sign release with the debug key unless you add your own keystore.
-            signingConfig = signingConfigs.getByName("debug")
+            // Sideloaded app: use the stable key when CI provides one, otherwise the debug key.
+            signingConfig = signingConfigs.findByName("cly") ?: signingConfigs.getByName("debug")
         }
     }
 

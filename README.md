@@ -31,7 +31,7 @@ Nobody has to pick a mode. Each time it connects, the app tries the fastest rout
 
 ## Install and set up
 
-1. Get the APK. Either download it from the repository's GitHub Actions run (**Actions → Build APK → Cell-You-Lure-apk**) or build it yourself (see "Build" below). Install it on every phone. You'll need to allow installing apps from your browser or file manager.
+1. Get the APK: download it from the hub (cak3dcreations.vercel.app) or this repo's latest **Release**, or build it yourself (see "Build" below). Install it on every phone. You'll need to allow installing apps from your browser or file manager.
 2. **Primary:** open the app, name the phone, and tap **This is the Primary**. Then grant the permissions it lists:
    - draw over other apps
    - notifications

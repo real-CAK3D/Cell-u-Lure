@@ -1,9 +1,14 @@
-name: Build APK
+name: Build and release APK
 
+# Every push to main builds the APK and publishes it as the latest GitHub Release,
+# which is what the CAK3D_Creations hub links to (releases/latest).
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -15,9 +20,48 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
+
+      # Optional stable signing key, so new versions install over old ones.
+      # Add repository secrets SIGNING_KEYSTORE_B64 (base64 of a .jks), SIGNING_STORE_PASSWORD,
+      # SIGNING_KEY_ALIAS and SIGNING_KEY_PASSWORD. Without them the build is signed with
+      # a throwaway debug key and each new release must be installed after uninstalling.
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "CLY_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Build
+        env:
+          CLY_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          CLY_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          CLY_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleRelease
+
+      - name: Name the APK
+        id: apk
+        run: |
+          VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          TAG="v${VERSION}-build${GITHUB_RUN_NUMBER}"
+          cp app/build/outputs/apk/release/app-release.apk "Cell-You-Lure-${TAG}.apk"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "file=Cell-You-Lure-${TAG}.apk" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: Cell-You-Lure-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ steps.apk.outputs.file }}
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.apk.outputs.tag }}
+          name: Cell-You-Lure ${{ steps.apk.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          files: ${{ steps.apk.outputs.file }}
+          body: |
+            Install this same APK on every phone (Primary and Secondaries). See the README for setup.
