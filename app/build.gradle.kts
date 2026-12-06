@@ -13,8 +13,9 @@ android {
         applicationId = "com.cellyoulure.app"
         minSdk = 26          // Android 8.0
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // Each CI build gets a higher versionCode so Android treats it as an update.
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.plus(100) ?: 1
+        versionName = "0.1.1"
         // Phones only (drops x86 emulator code from the WebRTC library, roughly halving the APK).
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         buildConfigField("String", "SUPABASE_URL", "\"${prop("cly.supabaseUrl")}\"")
