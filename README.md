@@ -38,7 +38,9 @@ Nobody has to pick a mode. Each time it connects, the app tries the fastest rout
    - unrestricted battery
 3. **Each Secondary:** open the app, name the phone, and tap **This is a Secondary**. Then grant the same permissions, plus **Accessibility** (this is what lets the Primary control the phone):
    - In Settings → Accessibility → Installed/Downloaded apps → Cell-You-Lure, turn it on.
-   - On Android 13 and later, if the switch is greyed out: go to App info, tap **⋮**, choose **Allow restricted settings**, and try again.
+   - On Android 13 and later this is blocked for apps installed from a browser. First try to turn it on and tap **Close** on the "App was denied access" message (that unlocks the next step). Then go to App info → **⋮** → **Allow restricted settings**, and turn it on again.
+   - On Samsung, if **⋮** has no such option, turn off **Auto Blocker** (Settings → Security and privacy) while you do this.
+   - Installing with [Obtainium](https://github.com/ImranR98/Obtainium) or `adb install` avoids the restriction altogether, and Obtainium also installs new releases for you.
 4. **Link them:** on the Primary, tap **Get a pairing code**. On the Secondary, enter the code and tap **Link**. The Secondary appears on the Primary's list within a few seconds.
 5. **View:** on the Primary, tap **View** next to a device, or open the bubble, pick the device, and tap **▶ View**.
 

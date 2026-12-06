@@ -255,9 +255,14 @@ class MainActivity : Activity() {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 })
                 if (!a11y) {
-                    add(text("In Accessibility, open \"Installed apps\" or \"Downloaded apps\", then Cell-You-Lure, and turn it on. " +
-                        "If the switch is greyed out (Android 13+), open App info, tap ⋮ at the top right, choose " +
-                        "\"Allow restricted settings\", and try again.", 12f, 0xFF9FB0C4.toInt()))
+                    add(text("1. Tap Open, go to Installed apps → Cell-You-Lure and try to turn it on. If Android says " +
+                        "\"App was denied access\" / \"Restricted setting\", tap Close. (This step is what unlocks step 2.)\n" +
+                        "2. Tap Open App info below, then ⋮ at the top right → Allow restricted settings.\n" +
+                        "3. Come back to Accessibility and turn Cell-You-Lure on.\n" +
+                        "Samsung: if ⋮ has no \"Allow restricted settings\", turn off Auto Blocker " +
+                        "(Settings → Security and privacy → Auto Blocker), repeat, then turn it back on.\n" +
+                        "Still stuck? Install the app with Obtainium or ADB instead of the browser; those installs aren't restricted.",
+                        12f, 0xFF9FB0C4.toInt()))
                     add(button("Open App info") {
                         startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
                     })
