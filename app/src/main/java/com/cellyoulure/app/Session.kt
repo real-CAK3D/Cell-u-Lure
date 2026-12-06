@@ -17,6 +17,7 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 
 /**
  * One live view between the Primary and a Secondary. The Secondary is the offerer: it adds its
@@ -24,7 +25,7 @@ import java.nio.ByteBuffer
  * events over the data channel. WebRTC picks the best route by itself: same Wi-Fi, Tailscale,
  * direct over the internet, or through a TURN relay if one is configured.
  *
- * All callbacks are delivered on the main thread.
+ * All callbacks to [Callbacks] are delivered on the main thread, except sendSignal (any thread).
  */
 class Session(
     val sid: String,
@@ -42,48 +43,57 @@ class Session(
 
     private val tag = "CLY-Session"
     private val main = Handler(Looper.getMainLooper())
+    /**
+     * Every call into the PeerConnection runs on this one thread, and WebRTC's own callbacks only
+     * queue work here. Nothing ever waits on a lock while WebRTC's signaling thread waits on us,
+     * so the app can't freeze, and dispose() can't overlap another call.
+     */
+    private val rtc = Executors.newSingleThreadExecutor()
     private val pc: PeerConnection
     private val iceJsonInit = iceJson
-    private var dc: DataChannel? = null
+    @Volatile private var dc: DataChannel? = null
     private var sender: RtpSender? = null
     private var bitrate = 0
-    private val queuedIce = ArrayList<IceCandidate>()
-    private var remoteSet = false
+    private var maxFps = 15
+    private val queuedIce = ArrayList<IceCandidate>() // rtc thread only
+    private var remoteSet = false                    // rtc thread only
     @Volatile var closed = false
         private set
     @Volatile var connected = false
         private set
 
+    /** Run [f] on the rtc thread if the session is still open. */
+    private fun onRtc(f: () -> Unit) {
+        if (closed) return
+        runCatching { rtc.execute { if (!closed) runCatching(f).onFailure { Log.w(tag, "rtc call failed", it) } } }
+    }
+
     // ---- Secondary (offerer) side ----
 
-    private var maxFps = 15
-
-    fun addVideo(track: VideoTrack, maxBitrate: Int, fps: Int) {
+    fun addVideo(track: VideoTrack, maxBitrate: Int, fps: Int) = onRtc {
         bitrate = maxBitrate
         maxFps = fps
         sender = pc.addTrack(track, listOf("cly"))
     }
 
-    fun startOffer() {
+    fun startOffer() = onRtc {
         dc = pc.createDataChannel("ctl", DataChannel.Init().apply { ordered = true }).also { register(it) }
-        withPc { it.createOffer(sdp { offer ->
-            withPc { p ->
-                p.setLocalDescription(sdp {
-                    withPc { applyBitrate() }
-                    if (!closed) cb.sendSignal(peerId, JSONObject().put("t", "offer").put("sid", sid).put("sdp", offer.description))
+        pc.createOffer(sdp { offer ->
+            onRtc {
+                pc.setLocalDescription(sdp {
+                    onRtc {
+                        applyBitrate()
+                        cb.sendSignal(peerId, JSONObject().put("t", "offer").put("sid", sid).put("sdp", offer.description))
+                    }
                 }, offer)
             }
-        }, MediaConstraints()) }
+        }, MediaConstraints())
     }
 
-    fun onAnswer(sdp: String) {
-        withPc { it.setRemoteDescription(sdp { main.post { remoteSet = true; flushIce() } },
-            SessionDescription(SessionDescription.Type.ANSWER, sdp)) }
+    fun onAnswer(sdp: String) = onRtc {
+        pc.setRemoteDescription(sdp { onRtc { remoteSet = true; flushIce() } },
+            SessionDescription(SessionDescription.Type.ANSWER, sdp))
     }
-
-    /** Runs [f] only while the connection is alive; never concurrently with dispose(). */
-    private fun withPc(f: (PeerConnection) -> Unit) = synchronized(lock) { if (!closed) f(pc) }
-    private val lock = Any()
 
     private fun applyBitrate() {
         val s = sender ?: return
@@ -98,51 +108,59 @@ class Session(
 
     // ---- Primary (answerer) side ----
 
-    fun onOffer(sdp: String) {
-        withPc { it.setRemoteDescription(sdp {
-            main.post { remoteSet = true; flushIce() }
-            withPc { p ->
-                p.createAnswer(sdp { answer ->
-                    withPc { p2 ->
-                        p2.setLocalDescription(sdp {
-                            if (!closed) cb.sendSignal(peerId, JSONObject().put("t", "answer").put("sid", sid).put("sdp", answer.description))
+    fun onOffer(sdp: String) = onRtc {
+        pc.setRemoteDescription(sdp {
+            onRtc {
+                remoteSet = true
+                flushIce()
+                pc.createAnswer(sdp { answer ->
+                    onRtc {
+                        pc.setLocalDescription(sdp {
+                            onRtc { cb.sendSignal(peerId, JSONObject().put("t", "answer").put("sid", sid).put("sdp", answer.description)) }
                         }, answer)
                     }
                 }, MediaConstraints())
             }
-        }, SessionDescription(SessionDescription.Type.OFFER, sdp)) }
+        }, SessionDescription(SessionDescription.Type.OFFER, sdp))
     }
 
     // ---- both ----
 
     fun onRemoteIce(c: JSONObject) {
         val cand = IceCandidate(c.optString("mid"), c.optInt("idx"), c.optString("sdp"))
-        if (remoteSet) withPc { it.addIceCandidate(cand) } else queuedIce.add(cand)
+        onRtc { if (remoteSet) pc.addIceCandidate(cand) else queuedIce.add(cand) }
     }
 
     private fun flushIce() {
-        if (closed) return
-        withPc { p -> queuedIce.forEach { p.addIceCandidate(it) } }
+        queuedIce.forEach { pc.addIceCandidate(it) }
         queuedIce.clear()
     }
 
     fun sendControl(msg: JSONObject): Boolean {
-        val ch = dc ?: return false
-        if (ch.state() != DataChannel.State.OPEN) return false
-        return ch.send(DataChannel.Buffer(ByteBuffer.wrap(msg.toString().toByteArray()), false))
+        if (closed || dc == null) return false
+        val bytes = msg.toString().toByteArray()
+        onRtc {
+            val ch = dc ?: return@onRtc
+            if (ch.state() == DataChannel.State.OPEN) ch.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        }
+        return true
     }
 
+    /** Call on the main thread. */
     fun close() {
-        synchronized(lock) {
-            if (closed) return
-            closed = true
-        }
+        if (closed) return
+        closed = true
         main.removeCallbacksAndMessages(null)
-        runCatching { dc?.unregisterObserver(); dc?.close(); dc?.dispose() }
-        runCatching { pc.close() }
-        // Let listeners detach from the remote track before it is disposed with the connection.
+        // Let listeners detach from the remote track first; it is disposed with the connection below.
         cb.onClosed(this)
-        synchronized(lock) { runCatching { pc.dispose() } }
+        runCatching {
+            rtc.execute {
+                runCatching { dc?.unregisterObserver(); dc?.close(); dc?.dispose() }
+                runCatching { pc.close() }
+                runCatching { pc.dispose() }
+            }
+            rtc.shutdown()
+        }
     }
 
     /** Give up if the connection never comes up (lost offer/answer, unreachable network). */
@@ -190,7 +208,7 @@ class Session(
         }
 
         override fun onDataChannel(ch: DataChannel) {
-            main.post { if (!closed) { dc = ch; register(ch) } }
+            onRtc { dc = ch; register(ch) }
         }
 
         override fun onSignalingChange(s: PeerConnection.SignalingState) {}
