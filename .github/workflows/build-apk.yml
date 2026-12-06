@@ -19,7 +19,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      # The Android SDK is preinstalled on GitHub's Ubuntu runners (ANDROID_HOME).
 
       # Optional stable signing key, so new versions install over old ones.
       # Add repository secrets SIGNING_KEYSTORE_B64 (base64 of a .jks), SIGNING_STORE_PASSWORD,
