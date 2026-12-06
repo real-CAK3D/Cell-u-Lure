@@ -27,8 +27,9 @@ import java.util.UUID
  * shows a notification). It keeps the link to the other phones, runs the floating widget, and
  * owns the video sessions.
  *
- * Primary: picks a Secondary, asks it to share, shows the video, sends control.
- * Secondary: answers the Primary, shares its screen (with Android's permission), carries out control.
+ * Every phone can view and control every other phone in the group, and can be viewed.
+ * The Primary is only special for pairing: it issues codes and keeps the group (members + shared
+ * group key) in sync on all phones.
  */
 class LinkService : Service() {
 
@@ -65,7 +66,7 @@ class LinkService : Service() {
         private set
     private var overlay: Overlay? = null
 
-    // ---------- Primary state ----------
+    // ---------- Viewing another phone ----------
     var selectedPeer: String? = null
         private set
     var view: Session? = null
@@ -79,15 +80,16 @@ class LinkService : Service() {
     private var offerReceived = false
     /** ICE candidates that arrived before the offer they belong to. */
     private val earlyIce = ArrayList<JSONObject>()
-    /** Latest hello/status from each Secondary: share on?, control allowed?, accessibility on? */
+    /** Latest status from each other phone: share on?, control allowed?, accessibility on? */
     val peerStatus = HashMap<String, JSONObject>()
 
-    // ---------- Secondary state ----------
+    // ---------- Being viewed ----------
     var share: ScreenShare? = null
         private set
-    var hostSession: Session? = null
-        private set
+    /** One session per phone currently viewing this one (several can watch at once). */
+    val hostSessions = LinkedHashMap<String, Session>()
     private var pendingReq: JSONObject? = null
+    /** Secondary: the Primary has confirmed this phone and sent the group. */
     var primaryAcked = false
         private set
     private var lastCtlWarning = 0L
@@ -95,7 +97,7 @@ class LinkService : Service() {
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!prefs.isPrimary) sendStatus("status")
+            broadcastStatus()
             main.postDelayed(this, 60_000)
         }
     }
@@ -105,11 +107,12 @@ class LinkService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        if (prefs.isPrimary) prefs.ensureGroupKey()
         Hub.service = this
         Rtc.init(this)
         createChannels()
         goForeground()
-        selectedPeer = prefs.peers().firstOrNull()?.id
+        selectedPeer = prefs.others().firstOrNull()?.id
         signaling = Signaling(this, prefs,
             onMessage = { from, msg -> main.post { onSignal(from, msg) } },
             onStateChanged = { main.post { stateChanged() } })
@@ -144,7 +147,7 @@ class LinkService : Service() {
         destroyed = true
         main.removeCallbacksAndMessages(null)
         stopView()
-        hostSession?.close()
+        hostSessions.values.toList().forEach { it.close() }
         share?.stop()
         overlay?.destroy()
         overlay = null
@@ -178,7 +181,8 @@ class LinkService : Service() {
 
     /** Pairing changed (new link, unlink, settings): reconnect to the right channel. */
     fun reload() {
-        if (prefs.peers().none { it.id == selectedPeer }) selectedPeer = prefs.peers().firstOrNull()?.id
+        if (prefs.isPrimary) prefs.ensureGroupKey()
+        if (prefs.others().none { it.id == selectedPeer }) selectedPeer = prefs.others().firstOrNull()?.id
         primaryAcked = false
         signaling.restartCloud()
         stateChanged()
@@ -188,8 +192,9 @@ class LinkService : Service() {
         if (prefs.isPrimary) {
             prefs.peers().forEach { signaling.send(it.id, JSONObject().put("t", "hello_req")) }
         } else {
-            sendStatus("hello")
+            sendHello()
         }
+        broadcastStatus()
     }
 
     fun isOnCellular(): Boolean {
@@ -199,32 +204,107 @@ class LinkService : Service() {
             !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
-    fun peerName(id: String?) = prefs.peers().firstOrNull { it.id == id }?.name ?: "device"
+    fun others(): List<Member> = prefs.others()
+
+    fun peerName(id: String?) = prefs.others().firstOrNull { it.id == id }?.name
+        ?: prefs.peers().firstOrNull { it.id == id }?.name ?: "device"
+
+    private fun isMyPrimary(id: String) = !prefs.isPrimary && prefs.peers().firstOrNull()?.id == id
+
+    // ---------------- group (Primary keeps everyone in sync) ----------------
+
+    private fun groupMsg(type: String): JSONObject {
+        val members = org.json.JSONArray()
+        members.put(JSONObject().put("id", prefs.deviceId).put("name", prefs.deviceName))
+        prefs.peers().forEach { members.put(JSONObject().put("id", it.id).put("name", it.name)) }
+        return JSONObject().put("t", type).put("name", prefs.deviceName).put("ice", prefs.iceJson())
+            .put("key", prefs.ensureGroupKey()).put("epoch", prefs.groupEpoch).put("members", members)
+    }
+
+    /** Primary: send the current member list and group key to every linked phone. */
+    fun broadcastGroup() {
+        if (!prefs.isPrimary) return
+        prefs.peers().forEach { signaling.send(it.id, groupMsg("group")) }
+    }
+
+    private fun applyGroup(msg: JSONObject) {
+        msg.optString("ice").takeIf { it.startsWith("[") }?.let { prefs.receivedIce = it }
+        val p = prefs.peers().firstOrNull() ?: return
+        val n = msg.optString("name").take(40)
+        if (n.isNotEmpty() && n != p.name) prefs.upsertPeer(p.copy(name = n))
+        val epoch = msg.optLong("epoch")
+        val key = msg.optString("key")
+        if (key.isNotEmpty() && epoch >= prefs.groupEpoch) { prefs.groupKey = key; prefs.groupEpoch = epoch }
+        msg.optJSONArray("members")?.let { arr ->
+            prefs.saveMembers((0 until arr.length()).map { i ->
+                arr.getJSONObject(i).let { Member(it.getString("id"), it.optString("name").take(40)) }
+            })
+        }
+        // Drop state for phones that left the group.
+        val ids = prefs.others().map { it.id }.toSet()
+        peerStatus.keys.retainAll(ids)
+        if (selectedPeer !in ids) { stopView(); selectedPeer = ids.firstOrNull() }
+        hostSessions.values.filter { it.peerId !in ids }.forEach { it.close() }
+        primaryAcked = true
+    }
+
+    // ---------------- status ----------------
+
+    private fun statusMsg(type: String): JSONObject {
+        val a11y = ControlService.isEnabled(this)
+        return JSONObject().put("t", type).put("name", prefs.deviceName)
+            .put("share", share != null).put("control", prefs.allowControl && a11y).put("a11y", a11y)
+    }
+
+    /** Tell every other phone whether this one is sharing and can be controlled. */
+    fun broadcastStatus() {
+        others().forEach { signaling.send(it.id, statusMsg("status")) }
+    }
+
+    private fun sendHello() {
+        prefs.peers().firstOrNull()?.let { signaling.send(it.id, statusMsg("hello")) }
+    }
+
+    // ---------------- incoming messages ----------------
 
     private fun onSignal(from: String, msg: JSONObject) {
         if (destroyed) return
         when (msg.optString("t")) {
-            // ---- Secondary -> Primary ----
-            "hello", "status" -> if (prefs.isPrimary) {
-                val pk = msg.optString("_pendingKey").takeIf { it.isNotEmpty() }
-                val name = msg.optString("name").ifEmpty { "Phone" }.take(40)
-                val known = prefs.peer(from)
-                when {
-                    pk != null -> {
-                        prefs.upsertPeer(Peer(from, name, pk))
-                        prefs.removePendingKey(pk)
-                        if (selectedPeer == null) selectedPeer = from
-                        notifyOnce("Linked: $name", "$name can now be viewed from this phone.")
+            "hello", "status" -> {
+                if (prefs.isPrimary) {
+                    val pk = msg.optString("_pendingKey").takeIf { it.isNotEmpty() }
+                    val name = msg.optString("name").ifEmpty { "Phone" }.take(40)
+                    val known = prefs.peer(from)
+                    var groupChanged = false
+                    when {
+                        pk != null -> {
+                            prefs.upsertPeer(Peer(from, name, pk))
+                            prefs.removePendingKey(pk)
+                            if (selectedPeer == null) selectedPeer = from
+                            groupChanged = true
+                            notifyOnce("Linked: $name", "$name joined. Every linked phone can now view it.")
+                        }
+                        known == null -> return
+                        known.name != name -> { prefs.upsertPeer(known.copy(name = name)); groupChanged = true }
                     }
-                    known == null -> return
-                    known.name != name -> prefs.upsertPeer(known.copy(name = name))
-                }
+                    if (msg.optString("t") == "hello" || pk != null) signaling.send(from, groupMsg("hello_ack"))
+                    if (groupChanged) broadcastGroup()
+                } else if (!prefs.isMember(from)) return
                 peerStatus[from] = msg
-                if (msg.optString("t") == "hello" || pk != null) {
-                    signaling.send(from, JSONObject().put("t", "hello_ack").put("name", prefs.deviceName).put("ice", prefs.iceJson()))
-                }
+                if (selectedPeer == null) selectedPeer = from
                 stateChanged()
             }
+            "hello_req" -> if (isMyPrimary(from)) { sendHello(); broadcastStatus() }
+            "hello_ack", "group" -> if (isMyPrimary(from)) {
+                val wasAcked = primaryAcked
+                applyGroup(msg)
+                if (!wasAcked) broadcastStatus()
+                stateChanged()
+            }
+            "unpair" -> if (isMyPrimary(from)) leaveGroup(notifyPrimary = false)
+            "leave" -> if (prefs.isPrimary && prefs.peer(from) != null) removeDevice(from, notify = false)
+
+            // ---- viewing ----
             "consent_wait" -> if (msg.optString("sid") == pendingSid) {
                 viewState = "Waiting on ${peerName(from)}: someone must tap \"Start now\" there"
                 stateChanged()
@@ -234,7 +314,7 @@ class LinkService : Service() {
                 viewState = msg.optString("reason", "Declined")
                 stateChanged()
             }
-            "offer" -> if (prefs.isPrimary && msg.optString("sid") == pendingSid && from == selectedPeer) {
+            "offer" -> if (msg.optString("sid") == pendingSid && from == selectedPeer) {
                 view?.close()
                 val s = Session(msg.getString("sid"), from, prefs.iceJson(), sessionCallbacks)
                 view = s
@@ -247,45 +327,26 @@ class LinkService : Service() {
                 stateChanged()
             }
 
-            // ---- Primary -> Secondary ----
-            "hello_req" -> if (!prefs.isPrimary && isMyPrimary(from)) sendStatus("hello")
-            "hello_ack" -> if (!prefs.isPrimary && isMyPrimary(from)) {
-                msg.optString("ice").takeIf { it.startsWith("[") }?.let { prefs.receivedIce = it }
-                val p = prefs.peer(from)!!
-                val n = msg.optString("name").take(40)
-                if (n.isNotEmpty() && n != p.name) prefs.upsertPeer(p.copy(name = n))
-                primaryAcked = true
-                stateChanged()
-            }
-            "view_req" -> if (!prefs.isPrimary && isMyPrimary(from)) handleViewRequest(msg)
-            "answer" -> hostSession?.takeIf { it.sid == msg.optString("sid") }?.onAnswer(msg.getString("sdp"))
-            "unpair" -> if (!prefs.isPrimary && isMyPrimary(from)) {
-                hostSession?.close()
-                share?.stop()
-                prefs.removePeer(from)
-                notifyOnce("Unlinked", "The Primary phone removed this device.")
-                reload()
-            }
+            // ---- being viewed ----
+            "view_req" -> if (prefs.isMember(from)) handleViewRequest(from, msg)
+            "answer" -> hostSessions[msg.optString("sid")]?.takeIf { it.peerId == from }?.onAnswer(msg.getString("sdp"))
 
             // ---- both ----
             "ice" -> {
                 val sid = msg.optString("sid")
                 val s = sessionFor(sid)
-                if (s != null) s.onRemoteIce(msg.getJSONObject("c"))
-                else if (prefs.isPrimary && sid == pendingSid && earlyIce.size < 50) earlyIce.add(msg.getJSONObject("c"))
+                if (s != null) { if (s.peerId == from) s.onRemoteIce(msg.getJSONObject("c")) }
+                else if (sid == pendingSid && earlyIce.size < 50) earlyIce.add(msg.getJSONObject("c"))
             }
             "stop" -> {
                 val sid = msg.optString("sid")
-                sessionFor(sid)?.close()
+                sessionFor(sid)?.takeIf { it.peerId == from }?.close()
                 if (pendingReq?.optString("sid") == sid) pendingReq = null
             }
         }
     }
 
-    private fun isMyPrimary(id: String) = prefs.peers().firstOrNull()?.id == id
-
-    private fun sessionFor(sid: String): Session? =
-        view?.takeIf { it.sid == sid } ?: hostSession?.takeIf { it.sid == sid }
+    private fun sessionFor(sid: String): Session? = view?.takeIf { it.sid == sid } ?: hostSessions[sid]
 
     private val sessionCallbacks = object : Session.Callbacks {
         override fun sendSignal(peerId: String, msg: JSONObject) { signaling.send(peerId, msg) }
@@ -298,7 +359,7 @@ class LinkService : Service() {
         }
 
         override fun onControl(s: Session, msg: JSONObject) {
-            if (s == hostSession) onControlFromPrimary(msg)
+            if (hostSessions[s.sid] === s) onControlFromViewer(s, msg)
             else if (s == view) when (msg.optString("t")) {
                 "ctl_off" -> { viewState = "Control is turned off on ${peerName(s.peerId)}"; stateChanged() }
                 "ctl_unavail" -> { viewState = "Turn on Cell-You-Lure in Accessibility on ${peerName(s.peerId)} to control it"; stateChanged() }
@@ -320,15 +381,15 @@ class LinkService : Service() {
                 if (viewState == "Connected" || viewState.startsWith("Connecting") || viewState.startsWith("Connection"))
                     viewState = "View ended"
             }
-            if (s == hostSession) {
-                hostSession = null
-                share?.pause()
+            if (hostSessions[s.sid] === s) {
+                hostSessions.remove(s.sid)
+                if (hostSessions.isEmpty()) share?.pause()
             }
             stateChanged()
         }
     }
 
-    // ================= Primary =================
+    // ================= viewing another phone =================
 
     fun selectPeer(id: String) {
         if (id == selectedPeer) return
@@ -351,6 +412,7 @@ class LinkService : Service() {
             .put("lc", prefs.lowOnCellular).put("ice", prefs.iceJson())
         val sent = signaling.send(peer, req)
         viewState = when {
+            !sent && !prefs.isPrimary && prefs.groupKey == null -> "Still joining the group. Make sure the Primary's app is on."
             !sent -> "Can't reach ${peerName(peer)}: no internet connection and not on the same Wi-Fi"
             !signaling.isOnline(peer) -> "${peerName(peer)} looks offline. Trying anyway…"
             else -> "Asking ${peerName(peer)} to share…"
@@ -382,41 +444,58 @@ class LinkService : Service() {
         view?.sendControl(msg)
     }
 
-    fun unpair(id: String) {
-        signaling.send(id, JSONObject().put("t", "unpair"))
+    // ================= group membership =================
+
+    /** Primary: remove a phone from the group and replace the group key. */
+    fun removeDevice(id: String, notify: Boolean = true) {
+        if (!prefs.isPrimary) return
+        if (notify) signaling.send(id, JSONObject().put("t", "unpair"))
         if (view?.peerId == id) stopView()
+        hostSessions.values.filter { it.peerId == id }.forEach { it.close() }
         prefs.removePeer(id)
         peerStatus.remove(id)
+        prefs.rotateGroupKey()
+        broadcastGroup()
         reload()
     }
 
-    // ================= Secondary =================
-
-    fun sendStatus(type: String) {
-        val primary = prefs.peers().firstOrNull() ?: return
-        val a11y = ControlService.isEnabled(this)
-        signaling.send(primary.id, JSONObject().put("t", type).put("name", prefs.deviceName)
-            .put("share", share != null).put("control", prefs.allowControl && a11y).put("a11y", a11y))
+    /** Secondary: leave the group (unlink from the Primary). */
+    fun leaveGroup(notifyPrimary: Boolean = true) {
+        val primary = prefs.peers().firstOrNull()
+        if (notifyPrimary && primary != null) signaling.send(primary.id, JSONObject().put("t", "leave"))
+        stopView()
+        hostSessions.values.toList().forEach { it.close() }
+        share?.stop()
+        prefs.savePeers(emptyList())
+        prefs.saveMembers(emptyList())
+        prefs.groupKey = null
+        prefs.groupEpoch = 0
+        prefs.receivedIce = null
+        peerStatus.clear()
+        if (!notifyPrimary) notifyOnce("Unlinked", "The Primary phone removed this device.")
+        // Give the "leave" message a moment to go out before switching channels.
+        main.postDelayed({ reload() }, if (notifyPrimary) 1500 else 0)
     }
 
-    private fun handleViewRequest(req: JSONObject) {
-        val primary = prefs.peers().firstOrNull() ?: return
+    // ================= being viewed =================
+
+    private fun handleViewRequest(from: String, req: JSONObject) {
         var q = req.optString("q", "medium")
         if (req.optBoolean("lc") && isOnCellular()) q = "low"
-        req.put("q", q)
+        req.put("q", q).put("_from", from)
         pendingReq = req
         // A request nobody approved in time is dropped, so a late "Start now" doesn't start a dead session.
         main.postDelayed({ if (pendingReq === req) pendingReq = null }, 90_000)
         if (share != null) {
             startHostSession(req)
         } else {
-            signaling.send(primary.id, JSONObject().put("t", "consent_wait").put("sid", req.optString("sid")))
-            requestConsent(userInitiated = false)
+            signaling.send(from, JSONObject().put("t", "consent_wait").put("sid", req.optString("sid")))
+            requestConsent(userInitiated = false, requester = from)
         }
     }
 
     /** Ask Android for screen-capture permission (Android shows its own "Start now" dialog). */
-    fun requestConsent(userInitiated: Boolean) {
+    fun requestConsent(userInitiated: Boolean, requester: String? = null) {
         if (share != null) return
         val i = Intent(this, ConsentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         // Opening a screen from the background is allowed because we can draw over other apps.
@@ -427,7 +506,7 @@ class LinkService : Service() {
             val pi = PendingIntent.getActivity(this, 3, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val n = NotificationCompat.Builder(this, CH_ALERT)
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("${peerName(prefs.peers().firstOrNull()?.id)} wants to view this screen")
+                .setContentTitle("${peerName(requester)} wants to view this screen")
                 .setContentText("Tap to allow screen sharing")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -455,7 +534,7 @@ class LinkService : Service() {
             goForeground()
             null
         }
-        sendStatus("status")
+        broadcastStatus()
         pendingReq?.let { if (share != null) startHostSession(it) }
         stateChanged()
     }
@@ -464,22 +543,21 @@ class LinkService : Service() {
         nm().cancel(CONSENT_NOTIF_ID)
         val req = pendingReq ?: return
         pendingReq = null
-        prefs.peers().firstOrNull()?.let {
-            signaling.send(it.id, JSONObject().put("t", "view_denied").put("sid", req.optString("sid"))
-                .put("reason", "${prefs.deviceName} declined screen sharing"))
-        }
+        signaling.send(req.optString("_from"), JSONObject().put("t", "view_denied").put("sid", req.optString("sid"))
+            .put("reason", "${prefs.deviceName} declined screen sharing"))
     }
 
     private fun startHostSession(req: JSONObject) {
         val sh = share ?: return
-        val primary = prefs.peers().firstOrNull() ?: return
+        val viewer = req.optString("_from").takeIf { it.isNotEmpty() } ?: return
         pendingReq = null
-        hostSession?.close()
+        // One session per viewer: replace that viewer's old session, keep the others.
+        hostSessions.values.filter { it.peerId == viewer }.forEach { it.close() }
         val q = Quality.of(req.optString("q", "medium"))
-        sh.setQuality(q)
+        if (hostSessions.isEmpty()) sh.setQuality(q)
         val ice = req.optString("ice").takeIf { it.startsWith("[") } ?: prefs.iceJson()
-        val s = Session(req.getString("sid"), primary.id, ice, sessionCallbacks)
-        hostSession = s
+        val s = Session(req.getString("sid"), viewer, ice, sessionCallbacks)
+        hostSessions[s.sid] = s
         s.addVideo(sh.track, q.bitrate, q.fps)
         s.startOffer()
         s.startWatchdog()
@@ -487,16 +565,15 @@ class LinkService : Service() {
         stateChanged()
     }
 
+    fun viewerNames(): List<String> = hostSessions.values.map { peerName(it.peerId) }.distinct()
+
     fun shareOff() {
-        hostSession?.let {
-            signaling.send(it.peerId, JSONObject().put("t", "stop").put("sid", it.sid))
-            it.close()
-        }
+        disconnectViewers()
         share?.stop() ?: onShareStopped(null)
     }
 
-    fun disconnectViewer() {
-        hostSession?.let {
+    fun disconnectViewers() {
+        hostSessions.values.toList().forEach {
             signaling.send(it.peerId, JSONObject().put("t", "stop").put("sid", it.sid))
             it.close()
         }
@@ -506,14 +583,13 @@ class LinkService : Service() {
         if (sh != null && sh !== share) return // an older share that was replaced
         if (destroyed) return
         share = null
-        hostSession?.close()
+        hostSessions.values.toList().forEach { it.close() }
         goForeground()
-        sendStatus("status")
+        broadcastStatus()
         stateChanged()
     }
 
-    private fun onControlFromPrimary(msg: JSONObject) {
-        val s = hostSession ?: return
+    private fun onControlFromViewer(s: Session, msg: JSONObject) {
         if (!prefs.allowControl) {
             warnCtl(s, "ctl_off"); return
         }
@@ -557,20 +633,16 @@ class LinkService : Service() {
 
     private fun statusLine(): String {
         if (!::signaling.isInitialized) return "Starting…"
+        val all = others()
+        if (all.isEmpty()) return if (prefs.isPrimary) "No linked phones yet" else "Not linked yet"
         val net = if (signaling.cloudConnected) "online" else "offline (local Wi-Fi only)"
-        return if (prefs.isPrimary) {
-            val n = prefs.peers().count { signaling.isOnline(it.id) }
-            val v = view?.let { " · viewing ${peerName(it.peerId)}" } ?: ""
-            "Primary · $net · $n of ${prefs.peers().size} devices reachable$v"
-        } else {
-            val p = prefs.peers().firstOrNull()
-            when {
-                p == null -> "Not linked yet"
-                hostSession != null -> "Screen being viewed by ${p.name}"
-                share != null -> "Sharing on, ready for ${p.name}"
-                else -> "Linked to ${p.name} · $net · sharing off"
-            }
-        }
+        val n = all.count { signaling.isOnline(it.id) }
+        val parts = mutableListOf("$net · $n of ${all.size} phones reachable")
+        view?.let { parts.add("viewing ${peerName(it.peerId)}") }
+        val viewers = viewerNames()
+        if (viewers.isNotEmpty()) parts.add("viewed by ${viewers.joinToString()}")
+        else if (share != null) parts.add("sharing on")
+        return parts.joinToString(" · ")
     }
 
     private fun buildNotification(): Notification {
@@ -587,7 +659,7 @@ class LinkService : Service() {
             .setContentIntent(open)
         if (::prefs.isInitialized && prefs.widgetVisible) b.addAction(0, "Hide widget", svc(ACTION_HIDE_WIDGET, 10))
         else b.addAction(0, "Show widget", svc(ACTION_SHOW_WIDGET, 11))
-        if (::prefs.isInitialized && !prefs.isPrimary && share != null) b.addAction(0, "Stop sharing", svc(ACTION_SHARE_OFF, 12))
+        if (share != null) b.addAction(0, "Stop sharing", svc(ACTION_SHARE_OFF, 12))
         b.addAction(0, "Turn off", svc(ACTION_STOP, 13))
         return b.build()
     }

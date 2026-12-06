@@ -151,7 +151,8 @@ class MainActivity : Activity() {
         if (prefs.role == null) { roleChooser(); return }
 
         root.addView(text(
-            (if (prefs.isPrimary) "Primary · controls the other phones" else "Secondary · can be viewed and controlled") +
+            (if (prefs.isPrimary) "Primary · hands out pairing codes" else "Secondary · linked through the Primary") +
+                " · every linked phone can view and control the others" +
                 "\n" + when {
                     svc == null -> "Background link is off"
                     svc.signaling.cloudConnected -> "Background link is on · online"
@@ -164,7 +165,7 @@ class MainActivity : Activity() {
             hrow(
                 button("Save name") {
                     prefs.deviceName = name.text.toString().ifBlank { prefs.deviceName }
-                    Hub.service?.let { if (!prefs.isPrimary) it.sendStatus("hello") }
+                    Hub.service?.let { it.broadcastGroup(); it.broadcastStatus(); if (!prefs.isPrimary) it.reload() }
                     Toast.makeText(this@MainActivity, "Saved", Toast.LENGTH_SHORT).show()
                 },
                 if (svc == null) button("Turn on", primary = true) {
@@ -181,7 +182,11 @@ class MainActivity : Activity() {
         }
 
         permissionsCard()
-        if (prefs.isPrimary) primaryCards() else secondaryCards()
+        if (prefs.isPrimary) addDeviceCard() else linkCard()
+        devicesCard()
+        sharingCard()
+        qualityCard()
+        if (prefs.isPrimary) relayCard()
 
         card("How phones connect") {
             add(text("Same Wi-Fi: found automatically, works even without internet.\n" +
@@ -209,8 +214,8 @@ class MainActivity : Activity() {
 
     private fun roleChooser() {
         card("What is this phone?") {
-            add(text("Set up one phone as the Primary (the one you hold and control from). " +
-                "Every other phone is a Secondary that links to it with a one-time code.", 14f))
+            add(text("Pick one phone as the Primary: it hands out the one-time codes that link the others. " +
+                "Every other phone is a Secondary. Once linked, any phone can view and control any other.", 14f))
             val name = field("Name for this phone", prefs.deviceName)
             add(name, 12)
             add(button("This is the Primary", primary = true) {
@@ -236,7 +241,7 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val battery = (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
         val a11y = ControlService.isEnabled(this)
-        val allOk = overlay && notif && battery && (prefs.isPrimary || a11y)
+        val allOk = overlay && notif && battery && a11y
 
         card(if (allOk) "Permissions ✓" else "Permissions needed") {
             add(check("Floating widget (draw over apps)", overlay, "Allow") {
@@ -250,8 +255,8 @@ class MainActivity : Activity() {
                     startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
                 }.onFailure { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
             })
-            if (!prefs.isPrimary) {
-                add(check("Remote control (Accessibility)", a11y, "Open") {
+            run {
+                add(check("Let other phones control this one (Accessibility)", a11y, "Open") {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 })
                 if (!a11y) {
@@ -278,18 +283,17 @@ class MainActivity : Activity() {
         rebuild()
     }
 
-    // ---------------- Primary ----------------
+    // ---------------- Pairing ----------------
 
-    private fun primaryCards() {
-        val svc = Hub.service
-        card("Add a device") {
+    private fun addDeviceCard() {
+        card("Add a phone") {
             add(text("On the new phone, install Cell-You-Lure, choose \"This is a Secondary\", and enter this code. " +
                 "Each code works once and expires after 10 minutes.", 13f))
             if (shownCode != null) {
                 val cv = text("", 34f, Color.WHITE, bold = true).apply { gravity = Gravity.CENTER; letterSpacing = 0.1f }
                 codeView = cv
                 add(cv, 12)
-                add(text("Keep this phone's background link on until the new device shows up below.", 12f, 0xFF9FB0C4.toInt()))
+                add(text("Keep this phone's background link on until the new phone shows up below.", 12f, 0xFF9FB0C4.toInt()))
             }
             add(button(if (busy) "Getting a code…" else if (shownCode != null) "New code" else "Get a pairing code", primary = true) {
                 if (busy) return@button
@@ -312,84 +316,9 @@ class MainActivity : Activity() {
                 }.start()
             }, 12)
         }
-
-        card("Linked devices") {
-            val peers = prefs.peers()
-            if (peers.isEmpty()) add(text("None yet.", 13f))
-            peers.forEach { p ->
-                val online = svc?.signaling?.isOnline(p.id) == true
-                val near = svc?.signaling?.isNearby(p.id) == true
-                val st = svc?.peerStatus?.get(p.id)
-                val detail = buildString {
-                    append(if (online) "online" else "offline")
-                    if (near) append(" · same Wi-Fi")
-                    if (st != null) {
-                        append(if (st.optBoolean("share")) " · sharing on" else " · sharing off")
-                        append(if (!st.optBoolean("a11y")) " · control not set up" else if (st.optBoolean("control")) " · control allowed" else " · control blocked")
-                    }
-                }
-                add(text("${if (online) "●" else "○"}  ${p.name}", 15f, if (online) Color.WHITE else 0xFF8792A2.toInt(), bold = true), 12)
-                add(text(detail, 12f, 0xFF9FB0C4.toInt()), 2)
-                hrow(
-                    button("View") {
-                        val s = Hub.service ?: run { Toast.makeText(this@MainActivity, "Turn on the background link first", Toast.LENGTH_SHORT).show(); return@button }
-                        if (!Settings.canDrawOverlays(this@MainActivity)) {
-                            Toast.makeText(this@MainActivity, "Allow the floating widget first", Toast.LENGTH_SHORT).show(); return@button
-                        }
-                        s.selectPeer(p.id)
-                        s.showPanel()
-                        s.startView()
-                        moveTaskToBack(true)
-                    },
-                    button("Remove") {
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle("Remove ${p.name}?")
-                            .setMessage("It will need a new code to link again.")
-                            .setPositiveButton("Remove") { _, _ ->
-                                Hub.service?.unpair(p.id) ?: prefs.removePeer(p.id)
-                                rebuild()
-                            }
-                            .setNegativeButton("Cancel", null).show()
-                    },
-                )
-            }
-        }
-
-        card("Video quality") {
-            add(text("Higher quality looks sharper but uses more data (roughly 250 MB/hour on Low, 700 MB/hour on Medium, 1.3 GB/hour on High).", 13f))
-            val opts = listOf("low" to "Low", "medium" to "Medium", "high" to "High")
-            hrow(*opts.map { (k, label) ->
-                button(if (prefs.quality == k) "✓ $label" else label, primary = prefs.quality == k) { prefs.quality = k; rebuild() }
-            }.toTypedArray())
-            val cb = CheckBox(this@MainActivity).apply {
-                text = "Use Low automatically on mobile data"; setTextColor(0xFFCDD5E0.toInt())
-                isChecked = prefs.lowOnCellular
-                setOnCheckedChangeListener { _, v -> prefs.lowOnCellular = v }
-            }
-            add(cb)
-        }
-
-        card("Connection settings (optional relay)") {
-            add(text("Only needed if viewing over mobile data keeps failing. A TURN relay forwards the encrypted video when the " +
-                "carrier blocks a direct connection. Paste the details from a TURN provider (for example Metered or Cloudflare). " +
-                "These are sent to your linked phones automatically.", 13f))
-            val url = field("turn:host:3478 (comma-separate several)", prefs.turnUrl)
-            val user = field("Username", prefs.turnUser)
-            val pass = field("Password / credential", prefs.turnPass, password = true)
-            add(url); add(user, 4); add(pass, 4)
-            add(button("Save relay") {
-                prefs.turnUrl = url.text.toString(); prefs.turnUser = user.text.toString(); prefs.turnPass = pass.text.toString()
-                Hub.service?.let { s ->
-                    prefs.peers().forEach { p -> s.signaling.send(p.id, org.json.JSONObject().put("t", "hello_req")) }
-                }
-                Toast.makeText(this@MainActivity, "Saved", Toast.LENGTH_SHORT).show()
-            })
-        }
     }
 
-    // ---------------- Secondary ----------------
-
-    private fun secondaryCards() {
+    private fun linkCard() {
         val svc = Hub.service
         val primary = prefs.peers().firstOrNull()
         card(if (primary == null) "Link to your Primary phone" else "Linked") {
@@ -411,6 +340,9 @@ class MainActivity : Activity() {
                             busy = false
                             r.onSuccess {
                                 prefs.savePeers(listOf(Peer(it.primaryId, it.primaryName, it.pairKey)))
+                                prefs.saveMembers(emptyList())
+                                prefs.groupKey = null
+                                prefs.groupEpoch = 0
                                 prefs.receivedIce = null
                                 prefs.serviceEnabled = true
                                 if (Hub.service == null) LinkService.start(this@MainActivity) else LinkService.command(this@MainActivity, LinkService.ACTION_RELOAD)
@@ -424,38 +356,132 @@ class MainActivity : Activity() {
                 }, 10)
             } else {
                 val online = svc?.signaling?.isOnline(primary.id) == true
-                add(text("${primary.name}  ${if (online) "● online" else "○ not reachable"}", 15f, Color.WHITE, bold = true))
-                if (svc != null && !svc.primaryAcked) add(text("Waiting for ${primary.name} to confirm. Make sure its background link is on.", 12f, 0xFFE0A030.toInt()))
-                add(button("Unlink") {
+                add(text("Primary: ${primary.name}  ${if (online) "● online" else "○ not reachable"}", 15f, Color.WHITE, bold = true))
+                if (svc != null && !svc.primaryAcked) add(text("Joining the group… make sure the app is on on ${primary.name}.", 12f, 0xFFE0A030.toInt()))
+                add(button("Leave the group") {
                     AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Unlink from ${primary.name}?")
-                        .setPositiveButton("Unlink") { _, _ ->
-                            Hub.service?.shareOff()
-                            prefs.savePeers(emptyList())
-                            LinkService.command(this@MainActivity, LinkService.ACTION_RELOAD)
+                        .setTitle("Leave the group?")
+                        .setMessage("This phone stops seeing the others and they stop seeing it. It will need a new code to rejoin.")
+                        .setPositiveButton("Leave") { _, _ ->
+                            Hub.service?.leaveGroup() ?: run {
+                                prefs.savePeers(emptyList()); prefs.saveMembers(emptyList()); prefs.groupKey = null
+                            }
                             rebuild()
                         }
                         .setNegativeButton("Cancel", null).show()
                 })
             }
         }
+    }
 
-        if (primary != null) card("Sharing and control") {
+    // ---------------- Devices (any phone can view any other) ----------------
+
+    private fun devicesCard() {
+        val svc = Hub.service
+        val list = prefs.others()
+        if (!prefs.isPrimary && prefs.peers().isEmpty()) return
+        card("Phones you can view") {
+            if (list.isEmpty()) add(text(if (prefs.isPrimary) "None yet. Get a pairing code above." else "Waiting for the group list…", 13f))
+            list.forEach { m ->
+                val online = svc?.signaling?.isOnline(m.id) == true
+                val near = svc?.signaling?.isNearby(m.id) == true
+                val st = svc?.peerStatus?.get(m.id)
+                val isPrimaryPhone = !prefs.isPrimary && prefs.peers().firstOrNull()?.id == m.id
+                val detail = buildString {
+                    append(if (online) "online" else "offline")
+                    if (isPrimaryPhone) append(" · Primary")
+                    if (near) append(" · same Wi-Fi")
+                    if (st != null) {
+                        append(if (st.optBoolean("share")) " · sharing on" else " · sharing off")
+                        append(if (!st.optBoolean("a11y")) " · control not set up" else if (st.optBoolean("control")) " · control allowed" else " · control blocked")
+                    }
+                }
+                add(text("${if (online) "●" else "○"}  ${m.name}", 15f, if (online) Color.WHITE else 0xFF8792A2.toInt(), bold = true), 12)
+                add(text(detail, 12f, 0xFF9FB0C4.toInt()), 2)
+                val viewBtn = button("View") {
+                    val s = Hub.service ?: run { Toast.makeText(this@MainActivity, "Turn on the background link first", Toast.LENGTH_SHORT).show(); return@button }
+                    if (!Settings.canDrawOverlays(this@MainActivity)) {
+                        Toast.makeText(this@MainActivity, "Allow the floating widget first", Toast.LENGTH_SHORT).show(); return@button
+                    }
+                    s.selectPeer(m.id)
+                    s.showPanel()
+                    s.startView()
+                    moveTaskToBack(true)
+                }
+                if (prefs.isPrimary) hrow(viewBtn, button("Remove") {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Remove ${m.name}?")
+                        .setMessage("It leaves the group, the group's key is replaced, and it will need a new code to link again.")
+                        .setPositiveButton("Remove") { _, _ ->
+                            Hub.service?.removeDevice(m.id) ?: prefs.removePeer(m.id)
+                            rebuild()
+                        }
+                        .setNegativeButton("Cancel", null).show()
+                }) else hrow(viewBtn)
+            }
+        }
+    }
+
+    // ---------------- This phone being viewed ----------------
+
+    private fun sharingCard() {
+        val svc = Hub.service
+        if (prefs.others().isEmpty()) return
+        card("Sharing and control (this phone)") {
             val sharing = svc?.share != null
+            val viewers = svc?.viewerNames().orEmpty()
             add(text(
-                if (sharing) "Screen sharing is ON. ${primary.name} can view this screen whenever it wants until you turn it off."
-                else "Screen sharing is OFF. When ${primary.name} asks to view, Android shows a \"Start now\" prompt here that someone has to tap. " +
-                    "Turn sharing on in advance so no tap is needed later.", 13f))
+                when {
+                    viewers.isNotEmpty() -> "Being viewed by ${viewers.joinToString()} right now."
+                    sharing -> "Screen sharing is ON. Linked phones can view this screen without asking until you turn it off."
+                    else -> "Screen sharing is OFF. When another phone asks to view, Android shows a \"Start now\" prompt here " +
+                        "that someone has to tap. Turn sharing on in advance so no tap is needed later."
+                }, 13f))
             add(button(if (sharing) "Turn sharing off" else "Turn sharing on", primary = !sharing) {
                 if (svc == null) { Toast.makeText(this@MainActivity, "Turn on the background link first", Toast.LENGTH_SHORT).show(); return@button }
                 if (sharing) svc.shareOff() else svc.requestConsent(userInitiated = true)
             })
             val cb = CheckBox(this@MainActivity).apply {
-                text = "Allow ${primary.name} to control this phone"; setTextColor(0xFFCDD5E0.toInt())
+                text = "Allow linked phones to control this phone"; setTextColor(0xFFCDD5E0.toInt())
                 isChecked = prefs.allowControl
-                setOnCheckedChangeListener { _, v -> prefs.allowControl = v; Hub.service?.sendStatus("status") }
+                setOnCheckedChangeListener { _, v -> prefs.allowControl = v; Hub.service?.broadcastStatus() }
             }
             add(cb)
+        }
+    }
+
+    // ---------------- Settings ----------------
+
+    private fun qualityCard() {
+        card("Video quality (when this phone views)") {
+            add(text("Higher quality looks sharper but uses more data (roughly 250 MB/hour on Low, 700 MB/hour on Medium, 1.3 GB/hour on High).", 13f))
+            val opts = listOf("low" to "Low", "medium" to "Medium", "high" to "High")
+            hrow(*opts.map { (k, label) ->
+                button(if (prefs.quality == k) "✓ $label" else label, primary = prefs.quality == k) { prefs.quality = k; rebuild() }
+            }.toTypedArray())
+            val cb = CheckBox(this@MainActivity).apply {
+                text = "Use Low automatically on mobile data"; setTextColor(0xFFCDD5E0.toInt())
+                isChecked = prefs.lowOnCellular
+                setOnCheckedChangeListener { _, v -> prefs.lowOnCellular = v }
+            }
+            add(cb)
+        }
+    }
+
+    private fun relayCard() {
+        card("Connection settings (optional relay)") {
+            add(text("Only needed if viewing over mobile data keeps failing. A TURN relay forwards the encrypted video when the " +
+                "carrier blocks a direct connection. Paste the details from a TURN provider (for example Metered or Cloudflare). " +
+                "These are sent to every linked phone automatically.", 13f))
+            val url = field("turn:host:3478 (comma-separate several)", prefs.turnUrl)
+            val user = field("Username", prefs.turnUser)
+            val pass = field("Password / credential", prefs.turnPass, password = true)
+            add(url); add(user, 4); add(pass, 4)
+            add(button("Save relay") {
+                prefs.turnUrl = url.text.toString(); prefs.turnUser = user.text.toString(); prefs.turnPass = pass.text.toString()
+                Hub.service?.broadcastGroup()
+                Toast.makeText(this@MainActivity, "Saved", Toast.LENGTH_SHORT).show()
+            })
         }
     }
 }

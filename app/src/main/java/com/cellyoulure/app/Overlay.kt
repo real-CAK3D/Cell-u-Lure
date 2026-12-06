@@ -120,18 +120,14 @@ class Overlay(private val svc: LinkService) {
     }
 
     private fun paintBubble() {
-        val color = if (svc.prefs.isPrimary) {
-            when {
-                svc.view?.connected == true -> 0xFF2FBF71.toInt()
-                svc.isViewing() -> 0xFFE0A030.toInt()
-                else -> 0xFF3A4150.toInt()
-            }
-        } else {
-            when {
-                svc.hostSession != null -> 0xFFE04848.toInt()
-                svc.share != null -> 0xFF2FBF71.toInt()
-                else -> 0xFF3A4150.toInt()
-            }
+        // Red: someone is watching this phone. Green: you're watching another phone.
+        // Amber: a view is starting. Teal: sharing is on, nobody watching. Grey: idle.
+        val color = when {
+            svc.hostSessions.isNotEmpty() -> 0xFFE04848.toInt()
+            svc.view?.connected == true -> 0xFF2FBF71.toInt()
+            svc.isViewing() -> 0xFFE0A030.toInt()
+            svc.share != null -> 0xFF2A9D8F.toInt()
+            else -> 0xFF3A4150.toInt()
         }
         bubble.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -182,7 +178,7 @@ class Overlay(private val svc: LinkService) {
         closePanel()
         expanded = true
         refreshers.clear()
-        val p = if (prefs.isPrimary) buildPrimaryPanel() else buildSecondaryPanel()
+        val p = buildPanel()
         val lp = baseLp(panelWidth(), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             x = ((screenW() - panelWidth()) / 2).coerceAtLeast(0)
             y = (bubbleLp.y + dp(64)).coerceAtMost(screenH() / 3)
@@ -258,7 +254,7 @@ class Overlay(private val svc: LinkService) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(t, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            if (prefs.isPrimary) addView(size, LinearLayout.LayoutParams(dp(40), dp(34)).apply { leftMargin = dp(4) })
+            addView(size, LinearLayout.LayoutParams(dp(40), dp(34)).apply { leftMargin = dp(4) })
             addView(min, LinearLayout.LayoutParams(dp(40), dp(34)).apply { leftMargin = dp(4) })
             addView(hide, LinearLayout.LayoutParams(dp(40), dp(34)).apply { leftMargin = dp(4) })
         }
@@ -277,7 +273,7 @@ class Overlay(private val svc: LinkService) {
 
     // ---------------- Primary ----------------
 
-    private fun buildPrimaryPanel(): LinearLayout {
+    private fun buildPanel(): LinearLayout {
         val p = card()
         p.addView(header(p, "Cell-You-Lure"))
 
@@ -287,8 +283,10 @@ class Overlay(private val svc: LinkService) {
         p.addView(spaced(scroller))
         refreshers.add {
             chips.removeAllViews()
-            val peers = prefs.peers()
-            if (peers.isEmpty()) chips.addView(label("No linked devices yet. Open the app to add one."))
+            val peers = svc.others()
+            if (peers.isEmpty()) chips.addView(label(
+                if (prefs.isPrimary) "No linked phones yet. Open the app to add one."
+                else "Not in a group yet. Open the app and enter a code from the Primary."))
             peers.forEachIndexed { i, peer ->
                 val online = svc.signaling.isOnline(peer.id)
                 val near = svc.signaling.isNearby(peer.id)
@@ -394,6 +392,7 @@ class Overlay(private val svc: LinkService) {
         }
         keyboardRow = kb; input = et
         p.addView(spaced(kb, 6))
+        addThisPhoneSection(p)
         return p
     }
 
@@ -502,57 +501,45 @@ class Overlay(private val svc: LinkService) {
         }
     }
 
-    // ---------------- Secondary ----------------
+    // ---------------- This phone (being viewed) ----------------
 
-    private fun buildSecondaryPanel(): LinearLayout {
-        val p = card()
-        p.addView(header(p, "Cell-You-Lure"))
-        val who = label("", 14f, Color.WHITE)
+    private fun addThisPhoneSection(p: LinearLayout) {
+        p.addView(spaced(View(ctx).apply { setBackgroundColor(0x22FFFFFF) }.also {
+            it.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        }, 10))
         val state = label("", 12f, 0xFF9FB0C4.toInt())
-        p.addView(spaced(who, 6)); p.addView(spaced(state, 2))
+        p.addView(spaced(state, 8))
 
         val shareBtn = btn("Sharing") {
             if (svc.share != null) svc.shareOff() else svc.requestConsent(userInitiated = true)
         }
         val ctlBtn = btn("Control") {
             prefs.allowControl = !prefs.allowControl
-            svc.sendStatus("status")
+            svc.broadcastStatus()
             refresh()
         }
-        p.addView(spaced(row(shareBtn, ctlBtn)))
+        val disconnect = btn("Disconnect") { svc.disconnectViewers() }
+        p.addView(spaced(row(shareBtn, ctlBtn, disconnect), 6))
 
-        val disconnect = btn("Disconnect viewer") { svc.disconnectViewer() }
-        p.addView(spaced(disconnect, 6))
-
-        val a11y = btn("Enable remote control (Accessibility)…") {
+        val a11y = btn("Let other phones control this one (Accessibility)…") {
             ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
         p.addView(spaced(a11y, 6))
 
-        p.addView(spaced(btn("Open app") {
-            ctx.startActivity(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            closePanel()
-        }, 6))
-
         refreshers.add {
-            val primary = prefs.peers().firstOrNull()
-            who.text = primary?.let { "Linked to ${it.name}" } ?: "Not linked. Open the app and enter a code."
-            val online = primary != null && svc.signaling.isOnline(primary.id)
+            val viewers = svc.viewerNames()
             state.text = when {
-                primary == null -> ""
-                svc.hostSession != null -> "Your screen is being viewed by ${primary.name}"
-                svc.share != null -> "Sharing is on. ${primary.name} can view without asking again."
-                else -> "Sharing is off. ${primary.name} will have to ask, and someone must tap \"Start now\" here." +
-                    if (online) "" else "\n${primary.name} is not reachable right now."
+                viewers.isNotEmpty() -> "THIS PHONE · being viewed by ${viewers.joinToString()}"
+                svc.share != null -> "THIS PHONE · sharing on, linked phones can view it without asking"
+                else -> "THIS PHONE · sharing off, viewing it needs a \"Start now\" tap here"
             }
             shareBtn.text = if (svc.share != null) "Sharing: ON" else "Sharing: OFF"
             tint(shareBtn, svc.share != null)
             val a11yOn = ControlService.isEnabled(ctx)
             ctlBtn.text = if (prefs.allowControl) "Control: allowed" else "Control: blocked"
             tint(ctlBtn, prefs.allowControl && a11yOn, 0xFF2D5BD7.toInt())
-            disconnect.visibility = if (svc.hostSession != null) View.VISIBLE else View.GONE
+            disconnect.visibility = if (viewers.isNotEmpty()) View.VISIBLE else View.GONE
             a11y.visibility = if (a11yOn) View.GONE else View.VISIBLE
         }
-        return p
     }
 }

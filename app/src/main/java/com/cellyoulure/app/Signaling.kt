@@ -65,7 +65,7 @@ class Signaling(
 
     /** Seal [msg] for [toId] with that pair's key (or [keyOverride]) and send it on every available path. */
     fun send(toId: String, msg: JSONObject, keyOverride: String? = null): Boolean {
-        val key = keyOverride ?: prefs.peer(toId)?.key ?: return false
+        val key = keyOverride ?: prefs.keyFor(toId) ?: return false
         msg.put("ts", System.currentTimeMillis())
         val id = UUID.randomUUID().toString()
         val (iv, ct) = Crypto.seal(key, msg.toString(), "$me>$toId|$id")
@@ -88,6 +88,8 @@ class Signaling(
         }
         val aad = "$from>$me|$id"
         var plain = prefs.peer(from)?.let { Crypto.open(it.key, iv, ct, aad) }
+        // Another member of the group (Secondary <-> Secondary).
+        if (plain == null) plain = prefs.groupKey?.let { Crypto.open(it, iv, ct, aad) }
         var pendingKey: String? = null
         if (plain == null && prefs.isPrimary) {
             // A brand-new Secondary saying hello with the key from a pairing code we issued.

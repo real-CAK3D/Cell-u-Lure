@@ -9,6 +9,9 @@ import java.util.UUID
 /** A linked device. On the Primary these are the Secondaries; on a Secondary it is the one Primary. */
 data class Peer(val id: String, val name: String, val key: String)
 
+/** Another phone in the group (any phone can view any other). */
+data class Member(val id: String, val name: String)
+
 /** A pairing code this Primary handed out and is waiting for a Secondary to use. */
 data class PendingCode(val code: String, val key: String, val expiresAt: Long)
 
@@ -129,6 +132,52 @@ class Prefs(ctx: Context) {
 
     @Synchronized
     fun removePendingKey(key: String) = savePending(pendingCodes().filter { it.key != key })
+
+    // ---------------- Group ----------------
+    // The Primary is the group's organizer. It hands every member a shared group key and the member
+    // list, so Secondaries can talk to each other too. Primary <-> Secondary messages keep using that
+    // device's own link key; Secondary <-> Secondary messages use the group key. Removing a device
+    // replaces the group key, so the removed phone can't read anything afterwards.
+
+    var groupKey: String?
+        get() = sp.getString("group_key", null)
+        set(v) = sp.edit().putString("group_key", v).apply()
+
+    var groupEpoch: Long
+        get() = sp.getLong("group_epoch", 0)
+        set(v) = sp.edit().putLong("group_epoch", v).apply()
+
+    /** Primary: create the group key on first use. */
+    fun ensureGroupKey(): String = groupKey ?: Crypto.newKey().also { groupKey = it; groupEpoch = 1 }
+
+    /** Primary: new key (after a device is removed). */
+    fun rotateGroupKey() { groupKey = Crypto.newKey(); groupEpoch = groupEpoch + 1 }
+
+    /** Secondary: member list as last sent by the Primary (includes the Primary and this phone). */
+    fun members(): List<Member> {
+        val arr = JSONArray(sp.getString("members", "[]"))
+        return (0 until arr.length()).map { arr.getJSONObject(it).let { o -> Member(o.getString("id"), o.getString("name")) } }
+    }
+
+    fun saveMembers(list: List<Member>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name)) }
+        sp.edit().putString("members", arr.toString()).apply()
+    }
+
+    /** Every other phone in the group, i.e. the phones this one can view. */
+    fun others(): List<Member> {
+        if (isPrimary) return peers().map { Member(it.id, it.name) }
+        val me = deviceId
+        val primary = peers().firstOrNull() ?: return emptyList()
+        val list = members().filter { it.id != me && it.id != primary.id }
+        return listOf(Member(primary.id, primary.name)) + list
+    }
+
+    fun isMember(id: String) = others().any { it.id == id }
+
+    /** Key for messages to [id]: its own link key if it has one, otherwise the group key. */
+    fun keyFor(id: String): String? = peer(id)?.key ?: if (isMember(id)) groupKey else null
 
     fun resetAll() {
         val id = deviceId
