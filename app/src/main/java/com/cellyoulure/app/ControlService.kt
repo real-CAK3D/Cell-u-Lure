@@ -27,9 +27,9 @@ class ControlService : AccessibilityService() {
             private set
 
         fun isEnabled(ctx: Context): Boolean {
-            val want = ComponentName(ctx, ControlService::class.java).flattenToString()
+            val want = ComponentName(ctx, ControlService::class.java)
             val list = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
-            return list.split(':').any { it.equals(want, ignoreCase = true) }
+            return list.split(':').any { ComponentName.unflattenFromString(it.trim()) == want }
         }
     }
 

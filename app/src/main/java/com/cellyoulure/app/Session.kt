@@ -56,31 +56,40 @@ class Session(
 
     // ---- Secondary (offerer) side ----
 
-    fun addVideo(track: VideoTrack, maxBitrate: Int) {
+    private var maxFps = 15
+
+    fun addVideo(track: VideoTrack, maxBitrate: Int, fps: Int) {
         bitrate = maxBitrate
+        maxFps = fps
         sender = pc.addTrack(track, listOf("cly"))
     }
 
     fun startOffer() {
         dc = pc.createDataChannel("ctl", DataChannel.Init().apply { ordered = true }).also { register(it) }
-        pc.createOffer(sdp { offer ->
-            pc.setLocalDescription(sdp {
-                applyBitrate()
-                cb.sendSignal(peerId, JSONObject().put("t", "offer").put("sid", sid).put("sdp", offer.description))
-            }, offer)
-        }, MediaConstraints())
+        withPc { it.createOffer(sdp { offer ->
+            withPc { p ->
+                p.setLocalDescription(sdp {
+                    withPc { applyBitrate() }
+                    if (!closed) cb.sendSignal(peerId, JSONObject().put("t", "offer").put("sid", sid).put("sdp", offer.description))
+                }, offer)
+            }
+        }, MediaConstraints()) }
     }
 
     fun onAnswer(sdp: String) {
-        pc.setRemoteDescription(sdp { main.post { remoteSet = true; flushIce() } },
-            SessionDescription(SessionDescription.Type.ANSWER, sdp))
+        withPc { it.setRemoteDescription(sdp { main.post { remoteSet = true; flushIce() } },
+            SessionDescription(SessionDescription.Type.ANSWER, sdp)) }
     }
+
+    /** Runs [f] only while the connection is alive; never concurrently with dispose(). */
+    private fun withPc(f: (PeerConnection) -> Unit) = synchronized(lock) { if (!closed) f(pc) }
+    private val lock = Any()
 
     private fun applyBitrate() {
         val s = sender ?: return
         runCatching {
             val p = s.parameters
-            p.encodings.forEach { it.maxBitrateBps = bitrate }
+            p.encodings.forEach { it.maxBitrateBps = bitrate; it.maxFramerate = maxFps }
             // Screens are mostly text: keep it sharp and drop frames rather than resolution.
             p.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
             s.parameters = p
@@ -90,26 +99,30 @@ class Session(
     // ---- Primary (answerer) side ----
 
     fun onOffer(sdp: String) {
-        pc.setRemoteDescription(sdp {
+        withPc { it.setRemoteDescription(sdp {
             main.post { remoteSet = true; flushIce() }
-            pc.createAnswer(sdp { answer ->
-                pc.setLocalDescription(sdp {
-                    cb.sendSignal(peerId, JSONObject().put("t", "answer").put("sid", sid).put("sdp", answer.description))
-                }, answer)
-            }, MediaConstraints())
-        }, SessionDescription(SessionDescription.Type.OFFER, sdp))
+            withPc { p ->
+                p.createAnswer(sdp { answer ->
+                    withPc { p2 ->
+                        p2.setLocalDescription(sdp {
+                            if (!closed) cb.sendSignal(peerId, JSONObject().put("t", "answer").put("sid", sid).put("sdp", answer.description))
+                        }, answer)
+                    }
+                }, MediaConstraints())
+            }
+        }, SessionDescription(SessionDescription.Type.OFFER, sdp)) }
     }
 
     // ---- both ----
 
     fun onRemoteIce(c: JSONObject) {
         val cand = IceCandidate(c.optString("mid"), c.optInt("idx"), c.optString("sdp"))
-        if (remoteSet) pc.addIceCandidate(cand) else queuedIce.add(cand)
+        if (remoteSet) withPc { it.addIceCandidate(cand) } else queuedIce.add(cand)
     }
 
     private fun flushIce() {
         if (closed) return
-        queuedIce.forEach { pc.addIceCandidate(it) }
+        withPc { p -> queuedIce.forEach { p.addIceCandidate(it) } }
         queuedIce.clear()
     }
 
@@ -120,14 +133,21 @@ class Session(
     }
 
     fun close() {
-        if (closed) return
-        closed = true
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+        }
         main.removeCallbacksAndMessages(null)
-        runCatching { dc?.unregisterObserver(); dc?.close() }
+        runCatching { dc?.unregisterObserver(); dc?.close(); dc?.dispose() }
         runCatching { pc.close() }
         // Let listeners detach from the remote track before it is disposed with the connection.
         cb.onClosed(this)
-        runCatching { pc.dispose() }
+        synchronized(lock) { runCatching { pc.dispose() } }
+    }
+
+    /** Give up if the connection never comes up (lost offer/answer, unreachable network). */
+    fun startWatchdog(ms: Long = 45_000) {
+        main.postDelayed({ if (!closed && !connected) close() }, ms)
     }
 
     private fun register(ch: DataChannel) {

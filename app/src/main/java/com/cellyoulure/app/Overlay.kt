@@ -318,7 +318,9 @@ class Overlay(private val svc: LinkService) {
         r.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
         r.setZOrderMediaOverlay(true)
         r.setEnableHardwareScaler(true)
-        box.addView(r, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        // WRAP_CONTENT + center: the renderer sizes itself to the video's aspect ratio (no cropping),
+        // so touch positions can be mapped straight onto its bounds.
+        box.addView(r, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         val ph = label("Pick a device and tap View", 13f, 0xFF8792A2.toInt()).apply { gravity = Gravity.CENTER }
         box.addView(ph, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         box.setOnTouchListener(VideoTouch(box))
@@ -457,11 +459,9 @@ class Overlay(private val svc: LinkService) {
         private var active = false
 
         private fun norm(x: Float, y: Float): FloatArray? {
-            if (frameW <= 0 || frameH <= 0 || box.width == 0) return null
-            val s = minOf(box.width.toFloat() / frameW, box.height.toFloat() / frameH)
-            val cw = frameW * s; val ch = frameH * s
-            val ox = (box.width - cw) / 2; val oy = (box.height - ch) / 2
-            val nx = (x - ox) / cw; val ny = (y - oy) / ch
+            val r = renderer ?: return null
+            if (frameW <= 0 || frameH <= 0 || r.width == 0 || r.height == 0) return null
+            val nx = (x - r.left) / r.width; val ny = (y - r.top) / r.height
             if (nx < -0.02f || nx > 1.02f || ny < -0.02f || ny > 1.02f) return null
             return floatArrayOf(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
         }

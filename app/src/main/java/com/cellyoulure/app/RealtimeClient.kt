@@ -29,7 +29,8 @@ class RealtimeClient(
 
     private val tag = "CLY-RT"
     private val topic = "realtime:$channel"
-    private val http = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+    // The Phoenix heartbeat (every 25 s) is the only keepalive, to keep radio wake-ups down.
+    private val http = OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
     private val thread = HandlerThread("cly-realtime").apply { start() }
     private val handler = Handler(thread.looper)
 
@@ -61,8 +62,8 @@ class RealtimeClient(
             ws?.close(1000, null)
             ws = null
             joined = false
+            thread.quitSafely()
         }
-        handler.postDelayed({ thread.quitSafely() }, 500)
     }
 
     val isJoined get() = joined
@@ -157,7 +158,7 @@ class RealtimeClient(
                 }
                 listener.onPresence(presence.keys.toSet())
             }
-            "phx_error", "phx_close" -> ws?.let { drop(it) }
+            "phx_error", "phx_close" -> ws?.let { it.cancel(); drop(it) }
         }
     }
 

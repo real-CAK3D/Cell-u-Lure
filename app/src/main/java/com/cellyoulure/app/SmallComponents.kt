@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.app.PendingIntent
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -30,7 +32,11 @@ class ConsentActivity : Activity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            runCatching { startActivityForResult(mpm.createScreenCaptureIntent(), req) }
+            // Whole screen only: a single-app share would go black as soon as you press Home remotely.
+            val intent = if (Build.VERSION.SDK_INT >= 34)
+                mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            else mpm.createScreenCaptureIntent()
+            runCatching { startActivityForResult(intent, req) }
                 .onFailure { deliver(RESULT_CANCELED, null) }
         }
     }
@@ -70,8 +76,12 @@ class WidgetTileService : TileService() {
         val p = Prefs(this)
         if (p.role == null) {
             val i = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            @Suppress("DEPRECATION", "StartActivityAndCollapseDeprecated")
-            startActivityAndCollapse(i)
+            if (Build.VERSION.SDK_INT >= 34) {
+                startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE))
+            } else {
+                @Suppress("DEPRECATION", "StartActivityAndCollapseDeprecated")
+                startActivityAndCollapse(i)
+            }
             return
         }
         if (Hub.service == null) {

@@ -29,6 +29,7 @@ class LanLink(
     private val nsd = ctx.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val exec = Executors.newCachedThreadPool()
+    private val sender = Executors.newSingleThreadExecutor() // keeps messages to a peer in order
     private val near = ConcurrentHashMap<String, InetSocketAddress>()
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
     @Volatile private var resolving = false
@@ -109,13 +110,12 @@ class LanLink(
     private fun acceptLoop(ss: ServerSocket) {
         while (!closed) {
             val s = try { ss.accept() } catch (e: Exception) { break }
-            exec.execute {
-                runCatching {
-                    s.use {
-                        it.soTimeout = 5000
-                        val line = it.getInputStream().bufferedReader().readLine()
-                        if (line != null && line.length < 256_000) onEnvelope(JSONObject(line))
-                    }
+            // Handled one at a time, in arrival order (offer before its ICE candidates).
+            runCatching {
+                s.use {
+                    it.soTimeout = 3000
+                    val line = it.getInputStream().bufferedReader().readLine()
+                    if (line != null && line.length < 256_000) onEnvelope(JSONObject(line))
                 }
             }
         }
@@ -124,7 +124,8 @@ class LanLink(
     /** Sends if the peer was seen on this network. Returns whether a send was attempted. */
     fun send(toId: String, env: JSONObject): Boolean {
         val addr = near[toId] ?: return false
-        exec.execute {
+        if (sender.isShutdown) return false
+        sender.execute {
             try {
                 Socket().use {
                     it.connect(addr, 3000)
@@ -145,5 +146,6 @@ class LanLink(
         runCatching { lock?.release() }
         near.clear()
         exec.shutdownNow()
+        sender.shutdownNow()
     }
 }

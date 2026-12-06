@@ -56,7 +56,6 @@ class ScreenShare(
         capturer.initialize(helper, ctx, source.capturerObserver)
         val (w, h) = targetSize()
         capturer.startCapture(w, h, quality.fps)
-        source.adaptOutputFormat(quality.longSide, quality.longSide, quality.fps)
         track = Rtc.factory.createVideoTrack("screen", source)
         dm.registerDisplayListener(displayListener, main)
         pause()
@@ -74,7 +73,6 @@ class ScreenShare(
         quality = q
         val (w, h) = targetSize()
         capturer.resize(w, h)
-        source.adaptOutputFormat(q.longSide, q.longSide, q.fps)
     }
 
     fun pause() { if (!paused) { paused = true; capturer.pause() } }

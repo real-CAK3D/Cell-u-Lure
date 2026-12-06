@@ -76,6 +76,9 @@ class LinkService : Service() {
         private set
     var controlOn = true
     private var pendingSid: String? = null
+    private var offerReceived = false
+    /** ICE candidates that arrived before the offer they belong to. */
+    private val earlyIce = ArrayList<JSONObject>()
     /** Latest hello/status from each Secondary: share on?, control allowed?, accessibility on? */
     val peerStatus = HashMap<String, JSONObject>()
 
@@ -199,6 +202,7 @@ class LinkService : Service() {
     fun peerName(id: String?) = prefs.peers().firstOrNull { it.id == id }?.name ?: "device"
 
     private fun onSignal(from: String, msg: JSONObject) {
+        if (destroyed) return
         when (msg.optString("t")) {
             // ---- Secondary -> Primary ----
             "hello", "status" -> if (prefs.isPrimary) {
@@ -234,8 +238,12 @@ class LinkService : Service() {
                 view?.close()
                 val s = Session(msg.getString("sid"), from, prefs.iceJson(), sessionCallbacks)
                 view = s
+                offerReceived = true
                 viewState = "Connecting…"
                 s.onOffer(msg.getString("sdp"))
+                earlyIce.forEach { s.onRemoteIce(it) }
+                earlyIce.clear()
+                s.startWatchdog()
                 stateChanged()
             }
 
@@ -260,8 +268,17 @@ class LinkService : Service() {
             }
 
             // ---- both ----
-            "ice" -> sessionFor(msg.optString("sid"))?.onRemoteIce(msg.getJSONObject("c"))
-            "stop" -> sessionFor(msg.optString("sid"))?.close()
+            "ice" -> {
+                val sid = msg.optString("sid")
+                val s = sessionFor(sid)
+                if (s != null) s.onRemoteIce(msg.getJSONObject("c"))
+                else if (prefs.isPrimary && sid == pendingSid && earlyIce.size < 50) earlyIce.add(msg.getJSONObject("c"))
+            }
+            "stop" -> {
+                val sid = msg.optString("sid")
+                sessionFor(sid)?.close()
+                if (pendingReq?.optString("sid") == sid) pendingReq = null
+            }
         }
     }
 
@@ -296,6 +313,8 @@ class LinkService : Service() {
         override fun onClosed(s: Session) {
             if (s == view) {
                 view = null
+                pendingSid = null
+                earlyIce.clear()
                 remoteTrack = null
                 overlay?.detachVideo()
                 if (viewState == "Connected" || viewState.startsWith("Connecting") || viewState.startsWith("Connection"))
@@ -326,6 +345,8 @@ class LinkService : Service() {
         stopView()
         val sid = UUID.randomUUID().toString()
         pendingSid = sid
+        offerReceived = false
+        earlyIce.clear()
         val req = JSONObject().put("t", "view_req").put("sid", sid).put("q", effectiveQuality())
             .put("lc", prefs.lowOnCellular).put("ice", prefs.iceJson())
         val sent = signaling.send(peer, req)
@@ -335,7 +356,7 @@ class LinkService : Service() {
             else -> "Asking ${peerName(peer)} to share…"
         }
         main.postDelayed({
-            if (pendingSid == sid && view == null) {
+            if (pendingSid == sid && !offerReceived) {
                 pendingSid = null
                 viewState = "No answer from ${peerName(peer)}. Is the app running there?"
                 stateChanged()
@@ -346,6 +367,7 @@ class LinkService : Service() {
 
     fun stopView() {
         pendingSid = null
+        earlyIce.clear()
         view?.let {
             signaling.send(it.peerId, JSONObject().put("t", "stop").put("sid", it.sid))
             it.close()
@@ -383,6 +405,8 @@ class LinkService : Service() {
         if (req.optBoolean("lc") && isOnCellular()) q = "low"
         req.put("q", q)
         pendingReq = req
+        // A request nobody approved in time is dropped, so a late "Start now" doesn't start a dead session.
+        main.postDelayed({ if (pendingReq === req) pendingReq = null }, 90_000)
         if (share != null) {
             startHostSession(req)
         } else {
@@ -416,9 +440,11 @@ class LinkService : Service() {
 
     private fun onProjectionOk(code: Int, data: Intent) {
         nm().cancel(CONSENT_NOTIF_ID)
-        val old = share
-        share = null
-        old?.stop()
+        if (share != null) {
+            // Already sharing (a second approval arrived): keep the current capture, drop the new token.
+            pendingReq?.let { startHostSession(it) }
+            return
+        }
         // Android 14+: the service must be a mediaProjection foreground service before capture starts.
         goForeground(withMedia = true)
         val q = Quality.of(pendingReq?.optString("q") ?: "medium")
@@ -454,8 +480,9 @@ class LinkService : Service() {
         val ice = req.optString("ice").takeIf { it.startsWith("[") } ?: prefs.iceJson()
         val s = Session(req.getString("sid"), primary.id, ice, sessionCallbacks)
         hostSession = s
-        s.addVideo(sh.track, q.bitrate)
+        s.addVideo(sh.track, q.bitrate, q.fps)
         s.startOffer()
+        s.startWatchdog()
         sh.resume()
         stateChanged()
     }
