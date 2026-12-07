@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">Cell-You-Lure</string>
-    <string name="a11y_label">Cell-You-Lure remote control</string>
+    <string name="app_name">Cell-u-Lure</string>
+    <string name="a11y_label">Cell-u-Lure remote control</string>
     <string name="a11y_desc">Lets your linked Primary phone tap, swipe, type and press Back/Home on this phone while you are sharing its screen. It only acts on commands from the phone you paired with a one-time code, and only while "Allow control" is on.</string>
-    <string name="tile_label">Cell-You-Lure</string>
+    <string name="tile_label">Cell-u-Lure</string>
 </resources>

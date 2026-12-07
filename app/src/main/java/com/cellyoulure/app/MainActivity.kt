@@ -41,6 +41,9 @@ class MainActivity : Activity() {
     private var shownCodeExpires = 0L
     private var codeView: TextView? = null
     private var busy = false
+    /** The relay fields are only shown while editing: Android 15+ hides a whole app from screen sharing
+     *  while a password field is on screen ("Screen content hidden for security"). */
+    private var editRelay = false
 
     // Don't rebuild while the user is typing in a field (it would wipe what they typed).
     private val onHub: () -> Unit = { if (currentFocus !is EditText) rebuild() }
@@ -146,7 +149,7 @@ class MainActivity : Activity() {
     private fun rebuild() {
         root.removeAllViews()
         codeView = null
-        root.addView(text("Cell-You-Lure", 26f, Color.WHITE, bold = true))
+        root.addView(text("Cell-u-Lure", 26f, Color.WHITE, bold = true))
         val svc = Hub.service
         if (prefs.role == null) { roleChooser(); return }
 
@@ -260,10 +263,10 @@ class MainActivity : Activity() {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 })
                 if (!a11y) {
-                    add(text("1. Tap Open, go to Installed apps → Cell-You-Lure and try to turn it on. If Android says " +
+                    add(text("1. Tap Open, go to Installed apps → Cell-u-Lure and try to turn it on. If Android says " +
                         "\"App was denied access\" / \"Restricted setting\", tap Close. (This step is what unlocks step 2.)\n" +
                         "2. Tap Open App info below, then ⋮ at the top right → Allow restricted settings.\n" +
-                        "3. Come back to Accessibility and turn Cell-You-Lure on.\n" +
+                        "3. Come back to Accessibility and turn Cell-u-Lure on.\n" +
                         "Samsung: if ⋮ has no \"Allow restricted settings\", turn off Auto Blocker " +
                         "(Settings → Security and privacy → Auto Blocker), repeat, then turn it back on.\n" +
                         "Still stuck? Install the app with Obtainium or ADB instead of the browser; those installs aren't restricted.",
@@ -274,7 +277,7 @@ class MainActivity : Activity() {
                 }
             }
             if (!battery) add(text("Samsung, Xiaomi, OnePlus and similar phones also have their own battery settings: " +
-                "set Cell-You-Lure to \"Unrestricted\" there, or Android may stop it in the background.", 12f, 0xFF9FB0C4.toInt()))
+                "set Cell-u-Lure to \"Unrestricted\" there, or Android may stop it in the background.", 12f, 0xFF9FB0C4.toInt()))
         }
     }
 
@@ -287,7 +290,7 @@ class MainActivity : Activity() {
 
     private fun addDeviceCard() {
         card("Add a phone") {
-            add(text("On the new phone, install Cell-You-Lure, choose \"This is a Secondary\", and enter this code. " +
+            add(text("On the new phone, install Cell-u-Lure, choose \"This is a Secondary\", and enter this code. " +
                 "Each code works once and expires after 10 minutes.", 13f))
             if (shownCode != null) {
                 val cv = text("", 34f, Color.WHITE, bold = true).apply { gravity = Gravity.CENTER; letterSpacing = 0.1f }
@@ -473,15 +476,22 @@ class MainActivity : Activity() {
             add(text("Only needed if viewing over mobile data keeps failing. A TURN relay forwards the encrypted video when the " +
                 "carrier blocks a direct connection. Paste the details from a TURN provider (for example Metered or Cloudflare). " +
                 "These are sent to every linked phone automatically.", 13f))
+            if (!editRelay) {
+                add(text(if (prefs.turnUrl.isEmpty()) "No relay set." else "Relay: ${prefs.turnUrl}", 13f, 0xFF9FB0C4.toInt()))
+                add(button(if (prefs.turnUrl.isEmpty()) "Add a relay" else "Edit relay") { editRelay = true; rebuild() })
+                return@card
+            }
+            add(text("While the password box is on screen, Android hides this app from anyone viewing this phone.", 12f, 0xFFE0A030.toInt()))
             val url = field("turn:host:3478 (comma-separate several)", prefs.turnUrl)
             val user = field("Username", prefs.turnUser)
             val pass = field("Password / credential", prefs.turnPass, password = true)
             add(url); add(user, 4); add(pass, 4)
-            add(button("Save relay") {
+            hrow(button("Save relay", primary = true) {
                 prefs.turnUrl = url.text.toString(); prefs.turnUser = user.text.toString(); prefs.turnPass = pass.text.toString()
                 Hub.service?.broadcastGroup()
+                editRelay = false; rebuild()
                 Toast.makeText(this@MainActivity, "Saved", Toast.LENGTH_SHORT).show()
-            })
+            }, button("Cancel") { editRelay = false; rebuild() })
         }
     }
 }

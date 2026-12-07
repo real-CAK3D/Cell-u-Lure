@@ -275,7 +275,7 @@ class Overlay(private val svc: LinkService) {
 
     private fun buildPanel(): LinearLayout {
         val p = card()
-        p.addView(header(p, "Cell-You-Lure"))
+        p.addView(header(p, "Cell-u-Lure"))
 
         // Device picker
         val chips = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }

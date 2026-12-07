@@ -362,7 +362,7 @@ class LinkService : Service() {
             if (hostSessions[s.sid] === s) onControlFromViewer(s, msg)
             else if (s == view) when (msg.optString("t")) {
                 "ctl_off" -> { viewState = "Control is turned off on ${peerName(s.peerId)}"; stateChanged() }
-                "ctl_unavail" -> { viewState = "Turn on Cell-You-Lure in Accessibility on ${peerName(s.peerId)} to control it"; stateChanged() }
+                "ctl_unavail" -> { viewState = "Turn on Cell-u-Lure in Accessibility on ${peerName(s.peerId)} to control it"; stateChanged() }
             }
         }
 
@@ -652,7 +652,7 @@ class LinkService : Service() {
             Intent(this, LinkService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val b = NotificationCompat.Builder(this, CH_LINK)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Cell-You-Lure")
+            .setContentTitle("Cell-u-Lure")
             .setContentText(statusLine())
             .setOngoing(true)
             .setOnlyAlertOnce(true)

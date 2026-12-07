@@ -1,4 +1,4 @@
-# Cell-You-Lure
+# Cell-u-Lure
 
 View and control any of your linked Android phones from any other one, through a floating widget.
 
@@ -39,7 +39,7 @@ Nobody has to pick a mode. Each time it connects, the app tries the fastest rout
    - notifications
    - unrestricted battery
    - **Accessibility** (this is what lets the other phones control this one):
-   - In Settings → Accessibility → Installed/Downloaded apps → Cell-You-Lure, turn it on.
+   - In Settings → Accessibility → Installed/Downloaded apps → Cell-u-Lure, turn it on.
    - On Android 13 and later this is blocked for apps installed from a browser. First try to turn it on and tap **Close** on the "App was denied access" message (that unlocks the next step). Then go to App info → **⋮** → **Allow restricted settings**, and turn it on again.
    - On Samsung, if **⋮** has no such option, turn off **Auto Blocker** (Settings → Security and privacy) while you do this.
    - Installing with [Obtainium](https://github.com/ImranR98/Obtainium) or `adb install` avoids the restriction altogether, and Obtainium also installs new releases for you.

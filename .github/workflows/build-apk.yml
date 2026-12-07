@@ -46,20 +46,20 @@ jobs:
         run: |
           VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
           TAG="v${VERSION}-build${GITHUB_RUN_NUMBER}"
-          cp app/build/outputs/apk/release/app-release.apk "Cell-You-Lure-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "Cell-u-Lure-${TAG}.apk"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "file=Cell-You-Lure-${TAG}.apk" >> "$GITHUB_OUTPUT"
+          echo "file=Cell-u-Lure-${TAG}.apk" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Cell-You-Lure-apk
+          name: Cell-u-Lure-apk
           path: ${{ steps.apk.outputs.file }}
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.apk.outputs.tag }}
-          name: Cell-You-Lure ${{ steps.apk.outputs.tag }}
+          name: Cell-u-Lure ${{ steps.apk.outputs.tag }}
           target_commitish: ${{ github.sha }}
           make_latest: true
           files: ${{ steps.apk.outputs.file }}
