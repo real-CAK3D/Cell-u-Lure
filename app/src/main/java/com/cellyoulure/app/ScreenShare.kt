@@ -61,12 +61,17 @@ class ScreenShare(
         pause()
     }
 
-    /** Real screen size scaled so the long side fits the quality level; even numbers for the encoder. */
+    /**
+     * Real screen size scaled so the long side fits the quality level, rounded to multiples of 16.
+     * Many phone video encoders (Samsung's included) send nothing, or a black picture, when a side
+     * isn't a multiple of 16. A tall phone usually lands on one by chance; a Fold's near-square
+     * inner screen does not (1280x1066), so it has to be rounded explicitly.
+     */
     private fun targetSize(): Pair<Int, Int> {
         val m = realMetrics(ctx)
         val scale = minOf(1f, quality.longSide.toFloat() / maxOf(m.widthPixels, m.heightPixels))
-        fun even(v: Float) = (v.toInt() / 2) * 2
-        return even(m.widthPixels * scale) to even(m.heightPixels * scale)
+        fun align(v: Float) = maxOf(16, (v.toInt() / 16) * 16)
+        return align(m.widthPixels * scale) to align(m.heightPixels * scale)
     }
 
     fun setQuality(q: Quality) {
