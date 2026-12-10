@@ -18,6 +18,10 @@ Android 8.0 or newer. Sideloaded APK, not on the Play Store (see "Limits" for wh
 
 ([Open the diagram](docs/architecture.html) as a page.)
 
+What runs inside the app on each phone, pulled apart layer by layer ([page](docs/exploded.html), [animated](docs/exploded-animated.html)):
+
+![Cell-u-Lure exploded view](docs/exploded.png)
+
 Nobody has to pick a mode. Each time it connects, the app tries the fastest route first:
 
 | Situation | What happens |
