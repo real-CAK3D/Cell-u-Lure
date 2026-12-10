@@ -14,6 +14,10 @@ Android 8.0 or newer. Sideloaded APK, not on the Play Store (see "Limits" for wh
 
 ## How the phones connect
 
+![Cell-u-Lure architecture](docs/architecture.png)
+
+([Open the diagram](docs/architecture.html) as a page.)
+
 Nobody has to pick a mode. Each time it connects, the app tries the fastest route first:
 
 | Situation | What happens |
